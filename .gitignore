@@ -1,0 +1,63 @@
+# Build output (recreated by ./build.sh and ./release.sh; releases are uploaded to GitHub, not committed)
+build/
+dist/
+*.dmg
+*.zip
+*.app/
+
+# Your own settings for publishing (copy release.config.example to create it)
+release.config
+
+# Never commit signing secrets. The private update key lives in the Keychain; only release-public-key.txt belongs here.
+*.p12
+*.p8
+*.pem
+*.key
+*.cer
+private-key*
+*-private*
+
+# Photos used for testing (keep personal photos out of the repository)
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.heic
+*.HEIC
+*.png
+*.PNG
+*.tif
+*.tiff
+*.webp
+*.cr2
+*.CR2
+*.cr3
+*.CR3
+*.nef
+*.NEF
+*.arw
+*.ARW
+*.dng
+*.DNG
+*.raf
+*.RAF
+*.orf
+*.ORF
+*.rw2
+*.RW2
+# ...except screenshots for the README, kept in docs/
+!docs/**
+
+# Mac and editor clutter
+.DS_Store
+._*
+.AppleDouble
+.Spotlight-V100
+.Trashes
+*.swp
+*~
+.vscode/
+.idea/
+xcuserdata/
+DerivedData/
+.swiftpm/

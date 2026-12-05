@@ -1,0 +1,3 @@
+# Copy this file to release.config and fill in your GitHub repository (owner/name).
+# The repository must be public so your friends' apps can download updates without logging in.
+UPDATE_REPO="your-github-username/photo-repair"
