@@ -8,6 +8,8 @@
 //   jfix check  <in.jpg>
 //   jfix info   <in.jpg>
 //   jfix planes <in.jpg> <out.bin>   full decode (continues past damage) to YCbCr planes
+//   jfix recolor <in.jpg> <ref.bin> <out.jpg> <step> [map.pgm|-] [first_error_mcu]
+//                                    colour-drift correction and reference check (see recolor.h)
 // Machine-readable results are printed on stdout as KEY=VALUE lines; logs go to stderr.
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,6 +138,29 @@ static void putdc(int c, int diff) {
     if (s) putbits(diff < 0 ? (uint32_t)(diff + (1<<s) - 1) : (uint32_t)diff, s);
 }
 static void copybits(int64_t p, int n) { while (n > 0) { int k = n > 16 ? 16 : n; putbits(peek16(p) >> (16 - k), k); p += k; n -= k; } }
+// one AC coefficient (run of zeros before it, value); returns 0 if this table can't code it
+static int putac(int c, int run, int v) {
+    int a = v < 0 ? -v : v, s = 0; while (a) { s++; a >>= 1; }
+    if (!s || s > 10) return 0;
+    Huff *h = &HT[1][tac[c]]; int rs = (run << 4) | s;
+    if (!h->elen[rs]) return 0;
+    putbits(h->ecode[rs], h->elen[rs]);
+    putbits(v < 0 ? (uint32_t)(v + (1<<s) - 1) : (uint32_t)v, s);
+    return 1;
+}
+static int fcmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+// median of (reference - image) over the real blocks of row(u) within 12 MCUs of u's column
+static double edgeOff(int u, int b, const int *smap) {
+    int r = u / MX, col = u % MX, c = bc[b]; double v[25]; int n = 0;
+    for (int x = col - 12; x <= col + 12; x++) {
+        if (x < 0 || x >= MX) continue;
+        int t = r * MX + x, sg = smap[t]; if (sg < 0) continue;
+        v[n++] = refb(t, b) - (Mrel[(long)sg*NB+b] + Moff[(long)sg*4+c]);
+    }
+    if (!n) return refb(u, b) - (Mrel[(long)smap[u]*NB+b] + Moff[(long)smap[u]*4+c]);
+    qsort(v, n, sizeof(double), fcmp); return n & 1 ? v[n/2] : 0.5 * (v[n/2-1] + v[n/2]);
+}
+static void puteob(int c) { Huff *h = &HT[1][tac[c]]; putbits(h->ecode[0], h->elen[0]); }
 
 // ---- header parsing ----
 static uint8_t *D; static long DN;
@@ -328,6 +353,20 @@ static int planesMode(const char *outPath) {
     return 0;
 }
 
+// reference: "JREF" int32 ncomp, per comp int32 w,h, then int16 data
+static int readRef(const char *path) {
+    FILE *f = fopen(path, "rb"); if (!f) { perror(path); return 1; }
+    char mg[4]; int32_t rn; if (fread(mg, 1, 4, f) != 4 || memcmp(mg, "JREF", 4) || fread(&rn, 4, 1, f) != 1 || rn != ncomp) { fprintf(stderr, "bad reference\n"); return 1; }
+    for (int c = 0; c < ncomp; c++) {
+        int32_t wh[2]; if (fread(wh, 4, 2, f) != 2 || wh[0] != RW[c] || wh[1] != RH[c]) { fprintf(stderr, "reference size mismatch\n"); return 1; }
+        R[c] = malloc(2L * RW[c] * RH[c]); if (fread(R[c], 2, (size_t)RW[c] * RH[c], f) != (size_t)RW[c] * RH[c]) { fprintf(stderr, "short reference\n"); return 1; }
+    }
+    fclose(f);
+    return 0;
+}
+
+#include "recolor.h"
+
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: jfix repair|check|info ...\n"); return 1; }
     FILE *f = fopen(argv[2], "rb"); if (!f) { perror(argv[2]); return 1; }
@@ -340,19 +379,13 @@ int main(int argc, char **argv) {
     printf("Q0=%d\nSOS=%ld\nHEADER_FIXED=%d\nPROGRESSIVE=0\n", qt0[cQ[0]], sos, headerFixes);
     if (!strcmp(argv[1], "info")) return 0;
     if (!strcmp(argv[1], "planes") && argc > 3) return planesMode(argv[3]);
+    if (!strcmp(argv[1], "recolor") && argc > 4) return recolorMode(argc, argv);
     if (!strcmp(argv[1], "check")) { loadbits(lastEOI(DN)); decodeAll(1); return 0; }
     if (strcmp(argv[1], "repair") || argc < 6) { fprintf(stderr, "bad arguments\n"); return 1; }
 
     long end = strtol(argv[3], 0, 16); if (end <= sos || end > DN) end = lastEOI(DN);
     loadbits(end);
-    // reference: "JREF" int32 ncomp, per comp int32 w,h, then int16 data
-    f = fopen(argv[4], "rb"); if (!f) { perror(argv[4]); return 1; }
-    char mg[4]; int32_t rn; if (fread(mg, 1, 4, f) != 4 || memcmp(mg, "JREF", 4) || fread(&rn, 4, 1, f) != 1 || rn != ncomp) { fprintf(stderr, "bad reference\n"); return 1; }
-    for (int c = 0; c < ncomp; c++) {
-        int32_t wh[2]; if (fread(wh, 4, 2, f) != 2 || wh[0] != RW[c] || wh[1] != RH[c]) { fprintf(stderr, "reference size mismatch\n"); return 1; }
-        R[c] = malloc(2L * RW[c] * RH[c]); if (fread(R[c], 2, (size_t)RW[c] * RH[c], f) != (size_t)RW[c] * RH[c]) { fprintf(stderr, "short reference\n"); return 1; }
-    }
-    fclose(f);
+    if (readRef(argv[4])) return 1;
 
     decodeAll(0);
     int nchains = NM ? Mchain[NM-1] + 1 : 0;
@@ -498,16 +531,40 @@ int main(int argc, char **argv) {
             int ua = -1, ub = -1, ka = 0, kb = 0;
             for (int k = 1; k <= 48; k++) { int u = t - k*MX; if (u < 0) break; if (smap[u] >= 0) { ua = u; ka = k; break; } }
             for (int k = 1; k <= 48; k++) { int u = t + k*MX; if (u >= TOT) break; if (smap[u] >= 0) { ub = u; kb = k; break; } }
+            // Small gaps: blend the real rows around them. Larger holes: take the content from the reference
+            // (the camera's preview) - its colour and shading per block - shifted to meet the real data at the
+            // edges, instead of smearing the rows above and below into streaks.
+            int small = ua >= 0 && ub >= 0 && ka + kb <= 3;
             for (int b = 0; b < NB; b++) {
                 int c = bc[b]; double val;
                 double A = ua >= 0 ? Mrel[smap[ua]*NB+b] + Moff[smap[ua]*4+c] : 0;
                 double B = ub >= 0 ? Mrel[smap[ub]*NB+b] + Moff[smap[ub]*4+c] : 0;
-                if (ua >= 0 && ub >= 0) val = (A * kb + B * ka) / (ka + kb);
-                else if (ua >= 0) val = A; else if (ub >= 0) val = B;
-                else val = refb(t, b) - bias[c];
+                if (small) val = (A * kb + B * ka) / (ka + kb);
+                else {
+                    // how the reference relates to the real data at the hole's top and bottom edge, smoothed
+                    // along the row so a coarse reference doesn't turn into stripes
+                    double oa = ua >= 0 ? edgeOff(ua, b, smap) : bias[c], ob = ub >= 0 ? edgeOff(ub, b, smap) : bias[c];
+                    double off = ua >= 0 && ub >= 0 ? (oa * kb + ob * ka) / (ka + kb) : ua >= 0 ? oa : ub >= 0 ? ob : bias[c];
+                    val = refb(t, b) - off;
+                }
                 int a = (int)lround(val); if (a > 2047) a = 2047; if (a < -2048) a = -2048;
                 putdc(c, a - pr[c]); pr[c] = a;
-                Huff *h = &HT[1][tac[c]]; putbits(h->ecode[0], h->elen[0]); // end of block
+                if (!small) {
+                    // shading inside the block from the reference's slope across neighbouring blocks
+                    int r = t / MX, col = t % MX;
+                    int gx0 = col * cH[c] + bx[b], gy0 = r * cV[c] + by[b];
+                    int xl = gx0 > 0 ? gx0 - 1 : gx0, xr = gx0 + 1 < RW[c] ? gx0 + 1 : gx0;
+                    int yu = gy0 > 0 ? gy0 - 1 : gy0, yd = gy0 + 1 < RH[c] ? gy0 + 1 : gy0;
+                    double qd = qtab[cQ[c]][0];
+                    double gxp = (xr > xl ? (R[c][gy0 * RW[c] + xr] - R[c][gy0 * RW[c] + xl]) / (double)(xr - xl) : 0) * qd / 64.0;   // levels per pixel
+                    double gyp = (yd > yu ? (R[c][yd * RW[c] + gx0] - R[c][yu * RW[c] + gx0]) / (double)(yd - yu) : 0) * qd / 64.0;
+                    int v1 = (int)lround(-18.23 * gxp / qtab[cQ[c]][1]), v2 = (int)lround(-18.23 * gyp / qtab[cQ[c]][2]);
+                    int run = 0;
+                    if (v1 && !putac(c, 0, v1)) v1 = 0;
+                    if (!v1) run = 1;
+                    if (v2) putac(c, run, v2);
+                }
+                puteob(c); // end of block
             }
         }
     }

@@ -10,7 +10,7 @@
 #    xcrun notarytool store-credentials photorepair --apple-id YOU --team-id TEAMID)
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION="1.2"
+VERSION="1.3"
 BUNDLE_ID="app.photorepair.mac"     # the app's identity on macOS; keep it the same across versions so updates and settings carry over
 APP="build/Photo Repair.app"
 MINOS="13.0"
@@ -80,12 +80,7 @@ if [ -n "${DEVELOPER_ID:-}" ] && [ -n "${NOTARY_PROFILE:-}" ]; then
 fi
 
 echo "• Packaging"
-STAGE=build/dmg
-mkdir -p "$STAGE"
-cp -R "$APP" "$STAGE/"
-ln -s /Applications "$STAGE/Applications"
-hdiutil create -quiet -volname "Photo Repair" -srcfolder "$STAGE" -ov -format UDZO "dist/Photo Repair $VERSION.dmg"
-rm -rf "$STAGE"
+tools/make-dmg.sh "$APP" "dist/Photo Repair $VERSION.dmg" >/dev/null   # install window with the first-open steps
 if [ -n "${DEVELOPER_ID:-}" ]; then
   codesign --force --timestamp --sign "$DEVELOPER_ID" "dist/Photo Repair $VERSION.dmg"
   [ -n "${NOTARY_PROFILE:-}" ] && xcrun notarytool submit "dist/Photo Repair $VERSION.dmg" --keychain-profile "$NOTARY_PROFILE" --wait && xcrun stapler staple "dist/Photo Repair $VERSION.dmg"

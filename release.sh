@@ -49,6 +49,24 @@ json.dump({"version": version, "notes": notes, "url": url, "size": int(size), "s
 PY
 echo "  appcast.json, Photo-Repair-$VERSION.zip and .dmg are in $OUT"
 
+# Release page text: your notes plus install steps for people downloading for the first time
+cat > "$OUT/release-notes.md" <<MD
+$NOTES
+
+### Install
+1. Download **Photo-Repair-$VERSION.dmg** below and open it.
+2. Drag **Photo Repair** onto **Applications**.
+
+### Opening it the first time
+Photo Repair isn't from the App Store, so macOS asks you to allow it once. If it says it *could not verify* Photo Repair:
+1. Click **Done** (not *Move to Bin*).
+2. Open **System Settings → Privacy & Security**.
+3. Scroll down, click **Open Anyway**, then confirm with your password or Touch ID.
+
+Only needed once. Already have Photo Repair? It updates itself: **Photo Repair → Check for Updates…**
+MD
+echo "  Release page text: $OUT/release-notes.md (paste it as the release description)"
+
 if [ "$MODE" = "--dry-run" ]; then echo "Dry run: nothing published."; exit 0; fi
 
 command -v gh >/dev/null || { echo; echo "GitHub's tool isn't installed. Either install it (brew install gh, then gh auth login) and run this again,"; \
@@ -57,7 +75,7 @@ gh auth status >/dev/null 2>&1 || { echo "Sign in to GitHub first: gh auth login
 
 echo "• Publishing v$VERSION to github.com/$UPDATE_REPO"
 gh release create "v$VERSION" "$ZIP" "$DMG" "$OUT/appcast.json" --repo "$UPDATE_REPO" \
-  --title "Photo Repair $VERSION" --notes "$NOTES" --latest
+  --title "Photo Repair $VERSION" --notes-file "$OUT/release-notes.md" --latest
 echo
 echo "Published. Installed copies of Photo Repair will offer this update within a day (or via Check for Updates…)."
 echo "New users can download: https://github.com/$UPDATE_REPO/releases/latest"

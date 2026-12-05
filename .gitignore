@@ -47,6 +47,7 @@ private-key*
 *.RW2
 # ...except screenshots for the README, kept in docs/
 !docs/**
+!assets/**
 
 # Mac and editor clutter
 .DS_Store

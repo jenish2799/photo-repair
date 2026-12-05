@@ -55,6 +55,8 @@ final class Job: ObservableObject, Identifiable {
     @Published var message = ""
     @Published var output: URL?
     @Published var missingPct: Double?
+    @Published var mismatchPct: Double?
+    @Published var colorFixedPct: Double = 0
     @Published var spots: Int?
     @Published var pixelSize: String?
     @Published var seconds: Double?
@@ -80,6 +82,14 @@ final class Job: ObservableObject, Identifiable {
         return String(message[..<r.lowerBound]) + "."
     }
     var name: String { source.lastPathComponent }
+    /// Share of the photo that is right: neither lost nor different from the camera's preview.
+    var goodPct: Double? { missingPct.map { max(0, 100 - max($0, mismatchPct ?? 0)) } }
+    var checkedAgainstPreview: Bool { mismatchPct != nil }
+    var goodLabel: String {
+        guard let g = goodPct else { return "" }
+        let n = g >= 99.995 ? "100%" : String(format: g >= 99 ? "%.2f%%" : "%.1f%%", g)
+        return checkedAgainstPreview ? "\(n) matches the original" : "\(n) recovered"
+    }
     var hasAfter: Bool { after != nil && (status == .repaired || status == .partial) }
     var fileSize: String {
         let n = (try? FileManager.default.attributesOfItem(atPath: source.path)[.size] as? Int) ?? 0
@@ -148,7 +158,7 @@ final class Store: ObservableObject {
         case .added: break
         case .name: list.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         case .status: list.sort { $0.status.sortRank < $1.status.sortRank }
-        case .damage: list.sort { ($0.missingPct ?? -1) > ($1.missingPct ?? -1) }
+        case .damage: list.sort { (100 - ($0.goodPct ?? 101)) > (100 - ($1.goodPct ?? 101)) }
         }
         return list
     }
@@ -196,6 +206,8 @@ final class Store: ObservableObject {
                 job.message = r.message
                 job.output = r.output
                 job.missingPct = r.missingPct
+                job.mismatchPct = r.mismatchPct
+                job.colorFixedPct = r.colorFixedPct
                 job.spots = r.spots
                 job.pixelSize = r.pixelSize
                 job.seconds = r.seconds
@@ -225,7 +237,7 @@ final class Store: ObservableObject {
         guard !job.status.busy else { return }
         if queue.operationCount == 0 { batchTotal = 0; batchDone = 0 }
         objectWillChange.send()
-        job.status = .queued; job.message = ""; job.output = nil; job.missingPct = nil; job.spots = nil
+        job.status = .queued; job.message = ""; job.output = nil; job.missingPct = nil; job.mismatchPct = nil; job.colorFixedPct = 0; job.spots = nil
         job.after = nil; job.hiAfter = nil; job.damageMap = nil
         enqueue(job)
     }
@@ -796,11 +808,10 @@ struct JobCard: View {
                 Text(job.shortMessage).font(.callout).foregroundColor(.secondary).lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true).help(job.message)
             }
-            if let pct = job.missingPct {
-                let rec = max(0, 100 - pct)
+            if let rec = job.goodPct {
                 RecoveryBar(pct: rec)
                 HStack {
-                    Text(rec >= 99.995 ? "100% recovered" : String(format: "%.2f%% recovered", rec))
+                    Text(job.goodLabel)
                     Spacer()
                     if roomy { Text("\(job.spots ?? 0) spots fixed") }
                 }.font(.caption.monospacedDigit()).foregroundColor(.secondary)
@@ -831,10 +842,11 @@ struct JobRow: View {
                     .font(.callout).foregroundColor(.secondary).lineLimit(1).help(job.message)
             }
             Spacer()
-            if let pct = job.missingPct {
+            if let g = job.goodPct {
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(String(format: "%.2f%%", max(0, 100 - pct))).font(.callout.monospacedDigit().weight(.medium))
-                    RecoveryBar(pct: max(0, 100 - pct)).frame(width: 90)
+                    Text(String(format: "%.2f%%", g)).font(.callout.monospacedDigit().weight(.medium))
+                        .help(job.checkedAgainstPreview ? "Matches the camera's own preview" : "Recovered")
+                    RecoveryBar(pct: g).frame(width: 90)
                 }
             }
             StatusPill(status: job.status).frame(width: 130, alignment: .trailing)
@@ -936,7 +948,7 @@ struct Viewer: View {
         .padding(.horizontal, 16).padding(.vertical, 10)
     }
 
-    var recovered: Double { max(0, 100 - (job.missingPct ?? 0)) }
+    var recovered: Double { job.goodPct ?? 100 }
 
     var inspector: some View {
         ScrollView {
@@ -945,7 +957,7 @@ struct Viewer: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(recovered >= 99.995 ? "100%" : String(format: "%.2f%%", recovered))
                             .font(.system(size: 34, weight: .bold, design: .rounded))
-                        Text("of the photo recovered").foregroundColor(.secondary)
+                        Text(job.checkedAgainstPreview ? "of the photo matches the camera's own preview" : "of the photo recovered").foregroundColor(.secondary)
                         RecoveryBar(pct: recovered)
                     }
                 }
@@ -954,7 +966,8 @@ struct Viewer: View {
                     Toggle(isOn: $store.showLostAreas) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Show lost areas")
-                            Text("Highlights the parts that had to be filled in").font(.caption).foregroundColor(.secondary)
+                            Text("Red: lost and filled in. Orange: still differs from the camera's preview.").font(.caption).foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }.toggleStyle(.switch)
                 }
@@ -963,6 +976,8 @@ struct Viewer: View {
                 VStack(alignment: .leading, spacing: 9) {
                     row("Damaged spots fixed", job.spots.map { "\($0)" })
                     row("Lost area", job.missingPct.map { String(format: "%.3f%%", $0) })
+                    row("Colors corrected", job.colorFixedPct >= 0.05 ? String(format: "%.1f%%", job.colorFixedPct) : nil)
+                    row("Differs from preview", job.mismatchPct.map { String(format: "%.2f%%", $0) })
                     row("Dimensions", job.pixelSize)
                     row("File size", job.fileSize)
                     row("Repair time", job.seconds.map { String(format: "%.1f s", $0) })

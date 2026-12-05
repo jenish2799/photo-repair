@@ -14,6 +14,8 @@ struct RepairResult {
     var message: String
     var output: URL? = nil
     var missingPct: Double? = nil
+    var mismatchPct: Double? = nil     // share of the photo that still differs from the camera's preview (nil: not checked)
+    var colorFixedPct: Double = 0      // share whose colour/brightness drift was corrected
     var spots: Int? = nil
     var damageMap: CGImage? = nil      // red where data was lost, already rotated like the photo
     var pixelSize: String? = nil
@@ -34,6 +36,7 @@ struct RepairOptions {
     var copyUndamaged = false
     var keepDates = true
     var wantMap = true
+    var deepCheck = ProcessInfo.processInfo.environment["PHOTOREPAIR_DEEPCHECK"] != "0"   // also check clean-decoding photos for hidden colour shifts
 }
 
 let jpegExtensions: Set<String> = ["jpg", "jpeg", "jpe"]
@@ -426,6 +429,28 @@ enum Engine {
     }
 
     /// Turn the engine's coverage map (P5 PGM, 0 = lost) into a red overlay, rotated like the photo.
+    static func readPGM(_ url: URL) -> (w: Int, h: Int, px: [UInt8])? {
+        guard let d = try? Data(contentsOf: url) else { return nil }
+        let b = [UInt8](d)
+        var fields: [Int] = [], i = 2, cur = ""
+        while i < b.count && fields.count < 3 {
+            let c = b[i]; i += 1
+            if c == 0x20 || c == 0x0A || c == 0x0D || c == 0x09 { if !cur.isEmpty { fields.append(Int(cur) ?? 0); cur = "" } }
+            else { cur.append(Character(UnicodeScalar(c))) }
+        }
+        guard fields.count == 3, i + fields[0] * fields[1] <= b.count else { return nil }
+        return (fields[0], fields[1], Array(b[i..<(i + fields[0] * fields[1])]))
+    }
+
+    /// One map for the viewer: 0 = lost (engine) or smoothed over (recolor), 128 = still differs from the preview.
+    static func mergeMaps(lost: URL, recolor: URL, to out: URL) -> Bool {
+        guard let r = readPGM(recolor) else { return false }
+        var px = r.px.map { $0 == 64 ? UInt8(0) : $0 }
+        if let l = readPGM(lost), l.w == r.w, l.h == r.h { for k in 0..<px.count where l.px[k] == 0 { px[k] = 0 } }
+        var d = Data("P5 \(r.w) \(r.h) 255\n".utf8); d.append(contentsOf: px)
+        return (try? d.write(to: out)) != nil
+    }
+
     static func damageOverlay(pgm url: URL, orientation o: Int) -> CGImage? {
         guard let d = try? Data(contentsOf: url) else { return nil }
         let b = [UInt8](d)
@@ -453,9 +478,13 @@ enum Engine {
                 case 8: sx = W - 1 - y; sy = x
                 default: break
                 }
-                if b[i + sy * W + sx] == 0 {
+                let v = b[i + sy * W + sx]
+                if v == 0 {                       // lost and filled in
                     let k = (y * dw + x) * 4
                     px[k] = 255; px[k + 1] = 45; px[k + 2] = 85; px[k + 3] = 255
+                } else if v == 128 {              // still differs from the camera's preview
+                    let k = (y * dw + x) * 4
+                    px[k] = 255; px[k + 1] = 159; px[k + 2] = 10; px[k + 3] = 255
                 }
             }
         }
@@ -695,7 +724,17 @@ enum Engine {
         let mainFile = tmp.appendingPathComponent("main.jpg")
         try Data(d[0..<min(d.count, scanEnd + 2)]).write(to: mainFile)
         let chk = try run(["check", mainFile.path])
-        if chk.kv["FIRST_ERROR_MCU"] == "-1" && !headerHealed {
+        // Data that decodes cleanly can still carry damage that shifts colours without breaking anything;
+        // the deep check compares such photos with their preview too.
+        let scanClean = chk.kv["FIRST_ERROR_MCU"] == "-1" && !headerHealed
+        func noDamage() throws -> RepairResult {
+            if opts.copyUndamaged {
+                try write(d, to: plannedDest, from: source, opts: opts)
+                return RepairResult(status: .ok, message: "No damage found — copied unchanged.", output: plannedDest, pixelSize: pixelSize)
+            }
+            return RepairResult(status: .ok, message: "No damage found — this photo is fine.", pixelSize: pixelSize)
+        }
+        if scanClean && (!opts.deepCheck || found == nil) {
             if opts.copyUndamaged {
                 try write(d, to: plannedDest, from: source, opts: opts)
                 return RepairResult(status: .ok, message: "No damage found — copied unchanged.", output: plannedDest, pixelSize: pixelSize)
@@ -708,6 +747,7 @@ enum Engine {
         progress("Preparing reference")
         var refs: [(Planes, String)] = []
         var previewClean = true
+        var previewLostPct = 0.0         // how much of the preview itself had to be rebuilt from the thumbnail
         var pvPlanesSize = (0, 0)
         let thumb = findThumbnail(d)
         if let pv = found?.bytes {
@@ -717,17 +757,36 @@ enum Engine {
                 refs.append((pl, "preview"))
                 pvPlanesSize = (pl.w, pl.h)
                 previewClean = kv["FIRST_ERROR_MCU"] == "-1"
-                if !previewClean, let th = thumb, let tpl = decodeYCbCr(th) {
+                let pinfo = try run(["info", pvFile.path])
+                let tpl = thumb.flatMap { decodeYCbCr($0) }
+                var pref: URL? = nil
+                if pinfo.code == 0, let tpl = tpl {
+                    let u = tmp.appendingPathComponent("pref.bin")
+                    try writeReference(pv, pinfo.kv, cropToAspect(tpl, width: pl.w, height: pl.h), to: u)
+                    pref = u
+                }
+                // The preview can be damaged in a way that still decodes: its colours drift from some point on.
+                // The tiny EXIF thumbnail is checked against it, and a drifted preview is corrected first.
+                func recolored(_ file: URL, _ name: String) -> Planes? {
+                    guard let pref = pref else { return nil }
+                    let out = tmp.appendingPathComponent("\(name)-rc.jpg")
+                    guard let st = try? run(["recolor", file.path, pref.path, out.path, "8"]), st.code == 0, st.kv["RECOLOR"] == "ok",
+                          (Double(st.kv["CORRECTED_PCT"] ?? "0") ?? 0) >= 1 else { return nil }
+                    return decodePlanes(file: out, tmp: tmp)?.0
+                }
+                if previewClean, let fixed = recolored(pvFile, "preview") {
+                    refs[0] = (fixed, "preview")
+                    previewClean = false        // so the saved photo gets a fresh preview made from the repair
+                }
+                if kv["FIRST_ERROR_MCU"] != "-1", let pref = pref {
                     progress("Repairing the built-in preview")
-                    let pinfo = try run(["info", pvFile.path])
-                    if pinfo.code == 0 {
-                        let pref = tmp.appendingPathComponent("pref.bin")
-                        try writeReference(pv, pinfo.kv, cropToAspect(tpl, width: pl.w, height: pl.h), to: pref)
-                        var e = pv.count - 2
-                        while e > 2 && !(pv[e] == 0xFF && pv[e + 1] == 0xD9) { e -= 1 }
-                        let pfix = tmp.appendingPathComponent("preview-fixed.jpg")
-                        let pst = try run(["repair", pvFile.path, String(e > 2 ? e : pv.count, radix: 16), pref.path, pfix.path])
-                        if pst.code == 0, let (fixed, _) = decodePlanes(file: pfix, tmp: tmp) { refs.append((fixed, "repaired preview")) }
+                    var e = pv.count - 2
+                    while e > 2 && !(pv[e] == 0xFF && pv[e + 1] == 0xD9) { e -= 1 }
+                    let pfix = tmp.appendingPathComponent("preview-fixed.jpg")
+                    let pst = try run(["repair", pvFile.path, String(e > 2 ? e : pv.count, radix: 16), pref.path, pfix.path])
+                    if pst.code == 0, let fixed = recolored(pfix, "preview-fixed") ?? decodePlanes(file: pfix, tmp: tmp)?.0 {
+                        refs.append((fixed, "repaired preview"))
+                        previewLostPct = Double(pst.kv["MISSING_PCT"] ?? "0") ?? 0
                     }
                 }
             } else if let pl = decodeYCbCr(pv) {
@@ -738,13 +797,23 @@ enum Engine {
             refs.append((cropToAspect(tpl, width: W, height: H), "thumbnail"))
         }
         guard !refs.isEmpty else {
+            if scanClean { return try noDamage() }
             return RepairResult(status: .failed, message: "Damage found, but this file has no readable built-in preview to guide the repair.", pixelSize: pixelSize)
         }
 
         // repair the main image with each reference and keep the best result
-        progress("Repairing image data")
-        var best: (out: URL, map: URL, kv: [String: String], name: String)? = nil
-        for (n, (pl, name)) in refs.enumerated() {
+        // A preview repaired with its own thumbnail has the right colours; the damaged preview as decoded can
+        // have whole stretches in the wrong colour, so it only wins if it recovers clearly more of the photo.
+        if let i = refs.firstIndex(where: { $0.1 == "repaired preview" }) { refs.insert(refs.remove(at: i), at: 0) }
+        progress(scanClean ? "Checking colors" : "Repairing image data")
+        var best: (out: URL, map: URL, kv: [String: String], name: String, ref: URL)? = nil
+        if scanClean {
+            let ref = tmp.appendingPathComponent("ref0.bin")
+            let r = refs[0]   // the repaired preview comes first when the preview was damaged
+            try writeReference(d, info.kv, r.0, to: ref)
+            best = (mainFile, tmp.appendingPathComponent("none.pgm"), ["MISSING_PCT": "0", "SEGMENTS": "0"], r.1, ref)
+        }
+        for (n, (pl, name)) in refs.enumerated() where !scanClean {
             if refs.count > 1 { progress("Repairing image data (\(n + 1)/\(refs.count))") }
             let ref = tmp.appendingPathComponent("ref\(n).bin")
             try writeReference(d, info.kv, pl, to: ref)
@@ -752,11 +821,12 @@ enum Engine {
             let st = try run(["repair", work.path, String(scanEnd, radix: 16), ref.path, out.path, map.path])
             guard st.code == 0, fm.fileExists(atPath: out.path) else { continue }
             let pct = Double(st.kv["MISSING_PCT"] ?? "100") ?? 100
-            if best == nil || pct < (Double(best!.kv["MISSING_PCT"] ?? "100") ?? 100) { best = (out, map, st.kv, name) }
+            let margin = best?.name == "repaired preview" ? 1.0 : 0.0
+            if best == nil || pct < (Double(best!.kv["MISSING_PCT"] ?? "100") ?? 100) - margin { best = (out, map, st.kv, name, ref) }
             if pct < 0.01 { break }
         }
         // the preview may belong to another photo (file-system mix-ups) or be too damaged: try the photo's own thumbnail
-        if (best.map { (Double($0.kv["MISSING_PCT"] ?? "100") ?? 100) > 1.0 } ?? true), !refs.contains(where: { $0.1 == "thumbnail" }),
+        if !scanClean, (best.map { (Double($0.kv["MISSING_PCT"] ?? "100") ?? 100) > 1.0 } ?? true), !refs.contains(where: { $0.1 == "thumbnail" }),
            let th = thumb, let tpl = decodeYCbCr(th) {
             progress("Trying the thumbnail as a guide")
             let ref = tmp.appendingPathComponent("ref-thumb.bin")
@@ -765,15 +835,48 @@ enum Engine {
             let st = try run(["repair", work.path, String(scanEnd, radix: 16), ref.path, out.path, map.path])
             if st.code == 0, fm.fileExists(atPath: out.path) {
                 let pct = Double(st.kv["MISSING_PCT"] ?? "100") ?? 100
-                if best == nil || pct < (Double(best!.kv["MISSING_PCT"] ?? "100") ?? 100) - 0.5 { best = (out, map, st.kv, "thumbnail") }
+                if best == nil || pct < (Double(best!.kv["MISSING_PCT"] ?? "100") ?? 100) - 0.5 { best = (out, map, st.kv, "thumbnail", ref) }
             }
         }
         guard let b = best else {
             return RepairResult(status: .failed, message: "The repair engine couldn't process this photo.", pixelSize: pixelSize)
         }
 
+        if let dbg = ProcessInfo.processInfo.environment["PHOTOREPAIR_DEBUG_DIR"] {   // test bench: keep what the engine produced
+            let base = URL(fileURLWithPath: dbg).appendingPathComponent(source.deletingPathExtension().lastPathComponent)
+            for (u, ext) in [(b.out, "out.jpg"), (b.ref, "ref.bin"), (b.map, "map.pgm")] {
+                try? fm.removeItem(at: base.appendingPathExtension(ext)); try? fm.copyItem(at: u, to: base.appendingPathExtension(ext))
+            }
+            for f in (try? fm.contentsOfDirectory(atPath: tmp.path)) ?? [] where f.hasPrefix("preview") || f.hasPrefix("pref") {
+                let dst = base.appendingPathExtension(f)
+                try? fm.removeItem(at: dst); try? fm.copyItem(at: tmp.appendingPathComponent(f), to: dst)
+            }
+        }
+
+        // colour drift: damage can leave everything after it tinted or darker while the data itself is intact.
+        // Compare with the reference, correct those stretches, smooth garbage at the damage points, and
+        // measure what still differs so the result is reported honestly.
+        progress("Checking colors")
+        var repairedURL = b.out, mapURL = b.map
+        var colorPct = 0.0, smoothPct = 0.0, mismatch: Double? = nil
+        let rcOut = tmp.appendingPathComponent("recolored.jpg"), rcMap = tmp.appendingPathComponent("recolor.pgm")
+        if let st = try? run(["recolor", b.out.path, b.ref.path, rcOut.path, scanClean ? "6" : b.name == "thumbnail" ? "8" : "-1", rcMap.path,
+                                scanClean ? "999999999" : (chk.kv["FIRST_ERROR_MCU"] ?? "-1"), scanClean ? "4" : "0"]), st.code == 0,
+           st.kv["RECOLOR"] == "ok", fm.fileExists(atPath: rcOut.path) {
+            repairedURL = rcOut
+            colorPct = Double(st.kv["CORRECTED_PCT"] ?? "0") ?? 0
+            smoothPct = Double(st.kv["SMOOTHED_PCT"] ?? "0") ?? 0
+            // a thumbnail is too coarse to judge by, and so is a preview that was mostly rebuilt from it
+            let coarse = b.name == "thumbnail" || (b.name == "repaired preview" && previewLostPct >= 30)
+            if !coarse { mismatch = Double(st.kv["MISMATCH_PCT"] ?? "") }
+            let merged = tmp.appendingPathComponent("map-merged.pgm")
+            if mergeMaps(lost: b.map, recolor: rcMap, to: merged) { mapURL = merged }
+        }
+        if scanClean && colorPct < 0.5 && smoothPct < 0.01 { return try noDamage() }
+        if scanClean && repairedURL == b.out { return try noDamage() }
+
         progress("Saving")
-        let repaired = [UInt8](try Data(contentsOf: b.out))
+        let repaired = [UInt8](try Data(contentsOf: repairedURL))
         var newPreview: [UInt8]? = nil
         if let f = found, f.viaMPF || findMPF(d) != nil {
             newPreview = previewClean ? f.bytes : (regeneratePreview(from: repaired, width: pvPlanesSize.0, height: pvPlanesSize.1) ?? f.bytes)
@@ -792,22 +895,35 @@ enum Engine {
         }
         try write(final, to: dest, from: source, opts: opts)
 
-        let pct = Double(b.kv["MISSING_PCT"] ?? "0") ?? 0
+        let pct = (Double(b.kv["MISSING_PCT"] ?? "0") ?? 0) + smoothPct
         let segs = Int(b.kv["SEGMENTS"] ?? "0") ?? 0
+        let off = mismatch ?? 0
         var status = RepairStatus.repaired
         var msg: String
-        if pct < 0.01 { msg = headerHealed && chk.kv["FIRST_ERROR_MCU"] == "-1" ? "Fully recovered — only the file header was damaged." : "Fully recovered." }
+        if off >= 3 && pct < 15 {
+            status = .partial
+            msg = String(format: "Needs a look: about %.0f%% of the photo doesn't match the camera's preview (orange in Show lost areas).", off)
+            if pct >= 0.01 { msg += String(format: " %.2f%% was lost and filled in.", pct) }
+        }
+        else if pct < 0.01 && off < 0.5 { msg = headerHealed && chk.kv["FIRST_ERROR_MCU"] == "-1" ? "Fully recovered — only the file header was damaged." : "Fully recovered." }
+        else if pct < 0.01 { msg = String(format: "Repaired. About %.1f%% of the photo differs slightly from the camera's preview.", off) }
         else if pct < 2 { msg = String(format: "Repaired. %.2f%% of the photo was lost and has been filled in (thin soft strips at 100%% zoom).", pct) }
         else if pct < 15 { status = .partial; msg = String(format: "Mostly repaired. %.1f%% was lost and filled in; some areas will look soft or smeared.", pct) }
         else { status = .partial; msg = String(format: "Heavily damaged. %.0f%% was lost; large areas are rebuilt from the low-res preview.", pct) }
+        if b.name == "repaired preview" && previewLostPct >= 30 && status == .repaired {
+            status = .partial
+            msg = "Repaired, but the colors couldn't be fully checked: the camera's preview was mostly destroyed too, so only the tiny thumbnail could guide the repair. " + msg
+        }
+        if colorPct >= 0.5 { notes.insert(String(format: "Damage had shifted the colors of %.0f%% of the photo; they were corrected to match the camera's preview.", colorPct), at: 0) }
         if b.name == "thumbnail" {
             msg += found == nil ? " The file has no usable built-in preview, so its small thumbnail guided the repair; filled areas will be soft."
                                 : " The built-in preview didn't match this photo, so its small thumbnail guided the repair; filled areas will be soft."
         }
         if b.name == "repaired preview" { notes.append("The built-in preview was damaged too, so it was repaired first.") }
         if !notes.isEmpty { msg += " " + notes.joined(separator: " ") }
-        let map = opts.wantMap && pct > 0 ? damageOverlay(pgm: b.map, orientation: orientation(of: source)) : nil
-        return RepairResult(status: status, message: msg, output: dest, missingPct: pct, spots: segs, damageMap: map, pixelSize: pixelSize)
+        let map = opts.wantMap && (pct > 0 || off > 0) ? damageOverlay(pgm: mapURL, orientation: orientation(of: source)) : nil
+        return RepairResult(status: status, message: msg, output: dest, missingPct: pct, mismatchPct: mismatch, colorFixedPct: colorPct,
+                            spots: segs, damageMap: map, pixelSize: pixelSize)
     }
 
     // MARK: file collection

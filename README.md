@@ -26,7 +26,9 @@ From then on it opens normally.
 | Problem | What Photo Repair does |
 |---|---|
 | Gray/green blocks, shifted bands or colours (camera JPEGs) | Bit-level repair: every intact stretch of data is put back in place, colour shifts are corrected, and only truly lost areas are filled in |
-| The photo's built-in preview is damaged too | Repairs the preview first using the tiny EXIF thumbnail, then repairs the photo |
+| Colours shifted after the damage point (a tint, or darker/brighter bands) even though the picture itself is complete | Measures every stretch of the photo against the camera's own preview and corrects the colours exactly; thin garbage lines at the damage points are smoothed over |
+| Lost areas | Filled from the camera's preview (its real colours and shading), blended into the surrounding data, instead of smeared streaks |
+| The photo's built-in preview is damaged too | Repairs the preview first (and corrects its colours) using the tiny EXIF thumbnail, then repairs the photo |
 | The built-in preview belongs to another photo (memory-card mix-ups) | Detects it and uses the photo's own thumbnail instead |
 | Damaged file header / won't open | Fixes damaged markers; if the image tables are destroyed, borrows them from a healthy photo from the same camera in the same folder |
 | Start of the file wiped | Rebuilds the start around the surviving image tables |
@@ -45,8 +47,10 @@ so your Mac stays cool and responsive.
 - Drop photos or folders on the window or the Dock icon, click **Choose Photos…** (⌘O), or right-click photos in
   Finder → **Open With → Photo Repair**.
 - Repaired copies are saved to **Desktop/Repaired Photos** (change it in Settings).
+- Every result is checked against the camera's own preview, and the card shows how much of the photo matches it.
+  Photos where a noticeable part still doesn't match go to **Needs Attention**.
 - Drag the handle on a card to compare before and after. Double-click a card for the large viewer, where
-  **Show lost areas** marks in red what had to be filled in.
+  **Show lost areas** marks in red what had to be filled in and in orange what still differs from the camera's preview.
 
 | Shortcut | |
 |---|---|
@@ -93,6 +97,7 @@ Produces `build/Photo Repair.app` plus a `.dmg` and `.zip` in `dist/`. The versi
 | `src/Updater.swift` | Update check, signature verification, install and relaunch |
 | `src/main.swift` | Entry point (window, or `--cli`) |
 | `tools/prtool.swift`, `release.sh` | Release signing and publishing |
+| `tools/make-dmg.sh`, `tools/dmg-background.swift` | Install window: background with the first-open steps, saved layout (`assets/dmg-layout.DS_Store`) |
 | `assets/AppIcon.icns` | Icon |
 
 ### Publishing a new version
